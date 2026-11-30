@@ -234,7 +234,7 @@ else:
     reason=deep_report.get('reason') or 'The next scheduled private run will assess whether enough history and the optional PyTorch dependency are available.'
     st.info(reason)
 
-st.subheader('Nyx 3.1 · free GPT-OSS and Llama comparison')
+st.subheader('Nyx 3.2 · dynamically discovered free GPT-OSS and Llama comparison')
 llm_report=latest_meta.get('llm') or {}
 if llm_report.get('available'):
     llm_rows=[]
@@ -260,6 +260,21 @@ if llm_report.get('available'):
                "An explicit NYX_FORECAST_MODEL=gpt or llama setting enables that provider for the next forecast.")
 else:
     st.info(llm_report.get('reason') or 'No free GPT-OSS/Llama benchmark is stored yet. Configure OPENROUTER_API_KEY in GitHub Actions secrets and run the private job.')
+
+# Show live model-family discovery separately from historical benchmark scores.
+discovery = llm_report.get('discovery') or {}
+if discovery:
+    discovery_rows = []
+    for family, status in discovery.items():
+        models = status.get('available_models') or []
+        discovery_rows.append({
+            'family': status.get('family', family.upper()),
+            'status': 'Available' if status.get('available') else 'Unavailable',
+            'free model IDs': ', '.join(models) if models else 'None currently listed',
+            'note': status.get('reason', ''),
+        })
+    st.caption('Runtime discovery checks the live OpenRouter catalogue. Only :free variants with $0 prompt and completion pricing are eligible; no paid or cross-family fallback is used.')
+    st.dataframe(pd.DataFrame(discovery_rows), use_container_width=True, hide_index=True)
 st.subheader('Nyx 3.0 · unified model leaderboard')
 leaderboard=[]
 for model_name, score in (latest_meta.get('walkforward') or {}).items():
