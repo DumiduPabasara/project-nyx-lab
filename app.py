@@ -177,7 +177,7 @@ st.metric('Expected prize per ticket (reference table)',f'Rs. {expected_prize_pe
           help='Identical for every possible ticket number under independent uniform draws, so choosing a "better" number cannot change it.')
 st.caption('Assumes 25 equally likely letters, six independent uniform digits, and at most one payable prize tier. The any-prize baseline includes letter, first digit, or last digit. Prize-aware scoring measures outcomes, not an increased ability to predict independent draws.')
 
-st.subheader('Nyx 2.0 · statistical model comparison')
+st.subheader('Nyx 3.0 · statistical model comparison')
 if len(history)>20:
     selected_classical,scores=classical_scores(data_version,history)
     model_df=pd.DataFrame([{
@@ -204,7 +204,7 @@ st.caption(f'{report["n_tests"]} tests on {report["draws"]} draws. With this man
            f'so only p < {report["bonferroni_threshold"]:.4f} (Bonferroni) is flagged: {flagged} flagged. '
            'These tests can only fail to reject randomness; they cannot prove a pattern is exploitable.')
 
-st.subheader('Nyx 2.0 · experimental deep learning')
+st.subheader('Nyx 3.0 · deep learning comparison')
 latest_saved=max(guesses,key=lambda p:int(p['draw_number'])) if guesses else None
 latest_meta=(latest_saved or {}).get('probabilities') or {}
 deep_report=latest_meta.get('deep_learning') or {}
@@ -234,5 +234,76 @@ else:
     reason=deep_report.get('reason') or 'The next scheduled private run will assess whether enough history and the optional PyTorch dependency are available.'
     st.info(reason)
 
-st.caption('Important: LSTM/GRU are experiments, not proven prediction advantages. Draw results may be independent and random. Prize-hit counts and reference prize values are historical evaluation statistics, not expected future winnings.')
+st.subheader('Nyx 3.1 · free GPT-OSS and Llama comparison')
+llm_report=latest_meta.get('llm') or {}
+if llm_report.get('available'):
+    llm_rows=[]
+    for provider, provider_score in llm_report.get('scores',{}).items():
+        for split in ('validation','test'):
+            metric=provider_score.get(split) or {}
+            llm_rows.append({
+                'provider':provider.upper(),
+                'configured_model':provider_score.get('model'),
+                'split':split,
+                'mean_log_loss':metric.get('mean_log_loss'),
+                'mean_brier_score':metric.get('mean_brier_score'),
+                'mean_symbol_hits':metric.get('mean_symbol_hits'),
+                'cases':metric.get('cases',0),
+                'mean_inference_seconds':metric.get('mean_inference_seconds'),
+                'successful_calls':metric.get('successful_calls',0),
+                'requested_calls':metric.get('requested_calls',0),
+            })
+    if llm_rows:
+        st.dataframe(pd.DataFrame(llm_rows),use_container_width=True,hide_index=True)
+    st.caption(f"LLM benchmark uses at most {llm_report.get('max_cases_per_split', 'N/A')} sampled cases per split. "
+               "GPT/Llama are benchmark-only by default and are not automatically promoted. "
+               "An explicit NYX_FORECAST_MODEL=gpt or llama setting enables that provider for the next forecast.")
+else:
+    st.info(llm_report.get('reason') or 'No free GPT-OSS/Llama benchmark is stored yet. Configure OPENROUTER_API_KEY in GitHub Actions secrets and run the private job.')
+st.subheader('Nyx 3.0 · unified model leaderboard')
+leaderboard=[]
+for model_name, score in (latest_meta.get('walkforward') or {}).items():
+    leaderboard.append({
+        'model':model_name.upper(), 'family':'Statistical',
+        'validation_log_loss':score.get('validation_mean_log_loss'),
+        'holdout_log_loss':score.get('test_mean_log_loss'),
+        'holdout_brier':score.get('test_mean_brier_score'),
+        'holdout_symbol_hits':score.get('test_mean_symbol_hits'),
+        'holdout_cases':score.get('test_cases'),
+    })
+for model_name, score in (deep_report.get('scores') or {}).items():
+    validation=score.get('validation') or {}
+    holdout=score.get('test') or {}
+    leaderboard.append({
+        'model':model_name.upper(), 'family':'Deep learning',
+        'validation_log_loss':validation.get('mean_log_loss'),
+        'holdout_log_loss':holdout.get('mean_log_loss'),
+        'holdout_brier':holdout.get('mean_brier_score'),
+        'holdout_symbol_hits':holdout.get('mean_symbol_hits'),
+        'holdout_cases':holdout.get('cases'),
+    })
+for provider, score in (llm_report.get('scores') or {}).items():
+    validation=score.get('validation') or {}
+    holdout=score.get('test') or {}
+    leaderboard.append({
+        'model':provider.upper()+' · '+str(score.get('model','')),
+        'family':'LLM',
+        'validation_log_loss':validation.get('mean_log_loss'),
+        'holdout_log_loss':holdout.get('mean_log_loss'),
+        'holdout_brier':holdout.get('mean_brier_score'),
+        'holdout_symbol_hits':holdout.get('mean_symbol_hits'),
+        'holdout_cases':holdout.get('cases'),
+    })
+if leaderboard:
+    st.dataframe(pd.DataFrame(leaderboard).sort_values(
+        'validation_log_loss',na_position='last'),use_container_width=True,hide_index=True)
+    st.caption('Leaderboard is descriptive, not a guarantee. LLM sample sizes may be smaller than statistical/deep-learning samples; compare case counts and avoid ranking incomparable samples.')
+else:
+    st.info('Unified leaderboard will populate after the next private runner forecast stores model evaluation metadata.')
+
+st.caption('LLM outputs are probabilistic estimates from prompts, not evidence of learned draw structure. '
+           'OpenRouter free-tier quotas and model availability can affect coverage; paid model IDs are rejected. '
+           'Lower log loss and Brier score are better; compare only on the same chronological cases.')
+
+st.caption('Important: LSTM/GRU/Transformer are experiments, not proven prediction advantages. Draw results may be independent and random. Prize-hit counts and reference prize values are historical evaluation statistics, not expected future winnings.')
 render_visitor_count()

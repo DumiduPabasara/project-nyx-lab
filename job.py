@@ -8,6 +8,7 @@ from datetime import date,datetime,timedelta,timezone
 from pathlib import Path
 from model import ALPHABET,probability_vectors,significantly_better,walkforward
 from deep_models import evaluate_deep_models, predict_next
+from llm_models import evaluate_llm_models, predict_next as predict_llm
 from storage import draws,insert_draw,insert_prediction,predictions
 
 
@@ -54,11 +55,29 @@ def forecast(history):
                 and significantly_better(deep_loss,validation.get('log_loss_ci_low'),validation.get('log_loss_ci_high'))):
             name=deep_name
 
+    # Run the capped free-tier LLM benchmark alongside the existing models.
+    # This report is stored with the forecast and never auto-promotes an LLM.
     try:
-        vectors=predict_next(history,name) if name in ('lstm','gru','ensemble') else probability_vectors(history,name)
+        llm_cases = int(os.getenv("NYX_LLM_EVAL_CASES", "2"))
+    except ValueError:
+        llm_cases = 2
+    llm_report = evaluate_llm_models(history, max_cases=llm_cases)
+
+    # Explicit operator override permits a configured GPT/Llama model to create
+    # the next forecast. Benchmark scores alone never auto-promote an LLM.
+    requested=os.getenv("NYX_FORECAST_MODEL", "").strip().lower()
+    if requested in ("gpt", "llama"):
+        name=requested
+    try:
+        if name in ("gpt", "llama"):
+            vectors,_=predict_llm(history,name)
+        elif name in ("lstm","gru","ensemble","transformer"):
+            vectors=predict_next(history,name)
+        else:
+            vectors=probability_vectors(history,name)
     except Exception as exc:
         # Preserve the established forecast path if optional neural fitting fails.
-        print(f'Neural forecast unavailable ({type(exc).__name__}); using classical model')
+        print(f'Optional model forecast unavailable ({type(exc).__name__}); using classical model')
         name=classical_name
         vectors=probability_vectors(history,name)
 
@@ -71,6 +90,7 @@ def forecast(history):
         # created_at is stamped by the database (trigger), not by this runner.
         probabilities={'vectors':vectors,'walkforward':scores,
                        'deep_learning':deep_report,
+                       'llm':llm_report,
                        'selected_model':name,
                        'selection_rule':'uniform unless a model beats uniform on validation log loss by >2.58 standard errors; holdout test is reporting-only'})
     return f'Draw {target}: '+('saved' if insert_prediction(record) else 'already saved')+' ('+name+')'

@@ -3,7 +3,7 @@ on:
   schedule:
     - cron: '0 0 * * *'
       timezone: 'Asia/Colombo'
-    - cron: '15 6,18 * * *'
+    - cron: '15 6 * * *'
       timezone: 'Asia/Colombo'
 permissions:
   contents: read
@@ -13,12 +13,18 @@ concurrency:
 jobs:
   collect:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 60
     env:
       NYX_SOURCE_URL: ${{ secrets.NYX_SOURCE_URL }}
       NYX_START_DRAW: ${{ vars.NYX_START_DRAW }}
       SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
       SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      NYX_GPT_MODEL: ${{ vars.NYX_GPT_MODEL }}
+      NYX_LLAMA_MODEL: ${{ vars.NYX_LLAMA_MODEL }}
+      NYX_LLM_EVAL_CASES: ${{ vars.NYX_LLM_EVAL_CASES || '2' }}
+      NYX_PUBLIC_URL: ${{ vars.NYX_PUBLIC_URL }}
+      NYX_FORECAST_MODEL: ${{ vars.NYX_FORECAST_MODEL }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
