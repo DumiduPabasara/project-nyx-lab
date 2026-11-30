@@ -1,5 +1,11 @@
 name: Nyx daily collection and forecast
 on:
+  workflow_dispatch:
+    inputs:
+      max-pages:
+        description: 'Maximum number of pages to collect'
+        required: false
+        default: '100'
   schedule:
     - cron: '0 0 * * *'
       timezone: 'Asia/Colombo'
