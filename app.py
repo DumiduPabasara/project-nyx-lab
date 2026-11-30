@@ -234,16 +234,34 @@ else:
     reason=deep_report.get('reason') or 'The next scheduled private run will assess whether enough history and the optional PyTorch dependency are available.'
     st.info(reason)
 
-st.subheader('Nyx 3.2 · dynamically discovered free GPT-OSS and Llama comparison')
+st.subheader('Nyx 3.3 · all dynamically discovered free-model comparison')
 llm_report=latest_meta.get('llm') or {}
-if llm_report.get('available'):
+discovered=llm_report.get('discovered_models') or []
+selected_models=llm_report.get('selected_models') or []
+if discovered:
+    st.caption(f"{len(discovered)} free text models discovered from OpenRouter. "
+               f"{len(selected_models)} selected for this run. Only live-listed :free models "
+               "with zero prompt and completion pricing are eligible.")
+    st.dataframe(pd.DataFrame([{
+        'model_id':m.get('id'),
+        'display_name':m.get('name'),
+        'context_length':m.get('context_length'),
+        'prompt_price':m.get('prompt_price'),
+        'completion_price':m.get('completion_price'),
+        'selected_for_benchmark':m.get('id') in selected_models,
+    } for m in discovered]),use_container_width=True,hide_index=True)
+else:
+    st.info(llm_report.get('reason') or
+            'No free-model catalogue has been stored yet. Run the private GitHub Actions job with OPENROUTER_API_KEY configured.')
+
+scores=llm_report.get('scores') or {}
+if scores:
     llm_rows=[]
-    for provider, provider_score in llm_report.get('scores',{}).items():
+    for model_id, score in scores.items():
         for split in ('validation','test'):
-            metric=provider_score.get(split) or {}
+            metric=score.get(split) or {}
             llm_rows.append({
-                'provider':provider.upper(),
-                'configured_model':provider_score.get('model'),
+                'model_id':model_id,
                 'split':split,
                 'mean_log_loss':metric.get('mean_log_loss'),
                 'mean_brier_score':metric.get('mean_brier_score'),
@@ -253,28 +271,29 @@ if llm_report.get('available'):
                 'successful_calls':metric.get('successful_calls',0),
                 'requested_calls':metric.get('requested_calls',0),
             })
-    if llm_rows:
-        st.dataframe(pd.DataFrame(llm_rows),use_container_width=True,hide_index=True)
-    st.caption(f"LLM benchmark uses at most {llm_report.get('max_cases_per_split', 'N/A')} sampled cases per split. "
-               "GPT/Llama are benchmark-only by default and are not automatically promoted. "
-               "An explicit NYX_FORECAST_MODEL=gpt or llama setting enables that provider for the next forecast.")
+    st.dataframe(pd.DataFrame(llm_rows),use_container_width=True,hide_index=True)
+    st.caption('Lower log loss and Brier score are better. Compare models on matching chronological cases; small samples are exploratory only.')
 else:
-    st.info(llm_report.get('reason') or 'No free GPT-OSS/Llama benchmark is stored yet. Configure OPENROUTER_API_KEY in GitHub Actions secrets and run the private job.')
+    st.info(llm_report.get('reason') or 'No free-model benchmark results are stored yet.')
 
-# Show live model-family discovery separately from historical benchmark scores.
-discovery = llm_report.get('discovery') or {}
-if discovery:
-    discovery_rows = []
-    for family, status in discovery.items():
-        models = status.get('available_models') or []
-        discovery_rows.append({
-            'family': status.get('family', family.upper()),
-            'status': 'Available' if status.get('available') else 'Unavailable',
-            'free model IDs': ', '.join(models) if models else 'None currently listed',
-            'note': status.get('reason', ''),
-        })
-    st.caption('Runtime discovery checks the live OpenRouter catalogue. Only :free variants with $0 prompt and completion pricing are eligible; no paid or cross-family fallback is used.')
-    st.dataframe(pd.DataFrame(discovery_rows), use_container_width=True, hide_index=True)
+usage=llm_report.get('model_usage') or []
+if usage:
+    st.subheader('OpenRouter model usage log')
+    st.dataframe(pd.DataFrame(usage),use_container_width=True,hide_index=True)
+    successful=sum(1 for event in usage if event.get('status')=='success')
+    failed=sum(1 for event in usage if event.get('status')=='error')
+    a,b,c=st.columns(3)
+    a.metric('Inference requests logged',len(usage))
+    b.metric('Successful requests',successful)
+    c.metric('Failed requests',failed)
+else:
+    st.caption('No individual OpenRouter inference calls have been logged yet.')
+
+st.caption(f"Free benchmark cap: {llm_report.get('max_models','N/A')} models × "
+           f"{llm_report.get('max_cases_per_split','N/A')} cases per split. "
+           "The exact model ID, timestamp, purpose, status, latency, response ID and token usage "
+           "are stored with the forecast metadata. Paid model IDs are rejected.")
+
 st.subheader('Nyx 3.0 · unified model leaderboard')
 leaderboard=[]
 for model_name, score in (latest_meta.get('walkforward') or {}).items():
@@ -297,11 +316,11 @@ for model_name, score in (deep_report.get('scores') or {}).items():
         'holdout_symbol_hits':holdout.get('mean_symbol_hits'),
         'holdout_cases':holdout.get('cases'),
     })
-for provider, score in (llm_report.get('scores') or {}).items():
+for model_id, score in (llm_report.get('scores') or {}).items():
     validation=score.get('validation') or {}
     holdout=score.get('test') or {}
     leaderboard.append({
-        'model':provider.upper()+' · '+str(score.get('model','')),
+        'model':model_id,
         'family':'LLM',
         'validation_log_loss':validation.get('mean_log_loss'),
         'holdout_log_loss':holdout.get('mean_log_loss'),

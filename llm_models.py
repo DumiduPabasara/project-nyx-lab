@@ -1,10 +1,9 @@
-"""Zero-cost GPT-OSS and Llama benchmarks through OpenRouter.
+"""Dynamic zero-cost OpenRouter model discovery and benchmarking.
 
-The OpenRouter model catalogue is discovered at runtime. Only explicit ``:free``
-variants with zero prompt and completion prices are eligible; models that merely
-show $0 pricing without the ``:free`` variant are excluded because OpenRouter may
-require a funded account for those routes. There is never a paid or cross-family
-fallback. GPT-OSS and Llama are reported independently when either family is absent.
+Every eligible text model is discovered at runtime. Eligibility requires both an
+explicit ``:free`` model ID and numeric $0 prompt/completion pricing. The exact
+model ID used for every attempted inference is recorded in ``model_usage`` so
+benchmark metadata saved with the forecast is auditable.
 """
 from __future__ import annotations
 
@@ -12,6 +11,7 @@ import json
 import math
 import os
 import time
+from datetime import datetime, timezone
 from typing import Any
 
 import requests
@@ -22,33 +22,73 @@ from deep_models import _row_labels, _mean_ci
 SYMBOL_SIZES = (len(ALPHABET), 10, 10, 10, 10, 10, 10)
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models?output_modalities=text"
-DEFAULT_GPT_MODEL = "openai/gpt-oss-20b:free"  # preference only; catalogue is authoritative
-DEFAULT_LLAMA_MODEL = "meta-llama/llama-3.3-70b-instruct:free"  # preference only
 DEFAULT_TIMEOUT = 45
 MAX_FREE_CASES_PER_SPLIT = 2
+DEFAULT_MAX_MODELS = 3
 _CATALOG_CACHE: list[dict[str, Any]] | None = None
 
-FAMILIES = {
-    "gpt": {"prefixes": ("openai/gpt-oss-",), "label": "GPT-OSS"},
-    "llama": {"prefixes": ("meta-llama/llama-",), "label": "Llama"},
-}
+
+def _is_zero_price(value: Any) -> bool:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(number) and number == 0.0
 
 
-def provider_config() -> dict[str, dict[str, Any]]:
-    """Expose GPT-OSS and Llama families backed by one OpenRouter key."""
-    enabled = bool(os.getenv("OPENROUTER_API_KEY", "").strip())
-    return {
-        "gpt": {
-            "enabled": enabled,
-            "model": os.getenv("NYX_GPT_MODEL", DEFAULT_GPT_MODEL).strip(),
-            "family_prefix": FAMILIES["gpt"]["prefixes"][0],
-        },
-        "llama": {
-            "enabled": enabled,
-            "model": os.getenv("NYX_LLAMA_MODEL", DEFAULT_LLAMA_MODEL).strip(),
-            "family_prefix": FAMILIES["llama"]["prefixes"][0],
-        },
-    }
+def _is_free_text_chat_model(item: Any) -> bool:
+    if not isinstance(item, dict):
+        return False
+    model_id = str(item.get("id", "")).strip()
+    if not model_id.endswith(":free"):
+        return False
+    architecture = item.get("architecture") or {}
+    modalities = architecture.get("output_modalities") or []
+    if "text" not in modalities:
+        return False
+    pricing = item.get("pricing") or {}
+    return _is_zero_price(pricing.get("prompt")) and _is_zero_price(pricing.get("completion"))
+
+
+def discover_free_models(force_refresh: bool = False) -> list[dict[str, Any]]:
+    """Discover all listed free text models; no provider/family allow-list."""
+    global _CATALOG_CACHE
+    if _CATALOG_CACHE is None or force_refresh:
+        response = requests.get(OPENROUTER_MODELS_URL, timeout=20)
+        response.raise_for_status()
+        payload = response.json()
+        raw_models = payload.get("data", []) if isinstance(payload, dict) else []
+        found = []
+        for item in raw_models:
+            if _is_free_text_chat_model(item):
+                found.append({
+                    "id": str(item["id"]),
+                    "name": str(item.get("name") or item["id"]),
+                    "context_length": item.get("context_length"),
+                    "prompt_price": str((item.get("pricing") or {}).get("prompt")),
+                    "completion_price": str((item.get("pricing") or {}).get("completion")),
+                })
+        _CATALOG_CACHE = sorted(found, key=lambda row: row["id"].lower())
+    return [dict(item) for item in _CATALOG_CACHE]
+
+
+def discover_free_model_ids(force_refresh: bool = False) -> list[str]:
+    return [item["id"] for item in discover_free_models(force_refresh)]
+
+
+def resolve_free_model(requested: str | None = None) -> str:
+    """Resolve an optional model preference against the live free catalogue."""
+    requested = (requested or "").strip()
+    if requested and not requested.endswith(":free"):
+        raise ValueError("Zero-cost mode only permits model IDs ending in :free")
+    available = discover_free_model_ids()
+    if requested and requested in available:
+        return requested
+    if requested:
+        raise RuntimeError(f"Requested free model is not currently listed: {requested}")
+    if not available:
+        raise RuntimeError("OpenRouter currently lists no eligible :free text models with zero prompt and completion pricing")
+    return available[0]
 
 
 def _headers() -> dict[str, str]:
@@ -61,88 +101,6 @@ def _headers() -> dict[str, str]:
         "HTTP-Referer": os.getenv("NYX_PUBLIC_URL", "https://project-nyx.streamlit.app"),
         "X-Title": "Project Nyx",
     }
-
-
-def _is_zero_price(value: Any) -> bool:
-    """Accept explicit numeric/string zero; reject missing or malformed prices."""
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return False
-    return math.isfinite(number) and number == 0.0
-
-
-def _is_free_text_chat_model(item: Any) -> bool:
-    if not isinstance(item, dict):
-        return False
-    model_id = str(item.get("id", ""))
-    if not model_id.endswith(":free"):
-        return False
-    architecture = item.get("architecture") or {}
-    modalities = architecture.get("output_modalities") or []
-    if "text" not in modalities:
-        return False
-    pricing = item.get("pricing") or {}
-    return _is_zero_price(pricing.get("prompt")) and _is_zero_price(pricing.get("completion"))
-
-
-def discover_free_models(force_refresh: bool = False) -> list[dict[str, Any]]:
-    """Fetch and cache the live catalogue of strictly free text chat variants.
-
-    The models endpoint is public; discovery does not consume a chat-completion
-    request or require a key. Only model IDs ending in ``:free`` are eligible.
-    """
-    global _CATALOG_CACHE
-    if _CATALOG_CACHE is None or force_refresh:
-        response = requests.get(OPENROUTER_MODELS_URL, timeout=20)
-        response.raise_for_status()
-        payload = response.json()
-        raw_models = payload.get("data", []) if isinstance(payload, dict) else []
-        _CATALOG_CACHE = [
-            {
-                "id": str(item["id"]),
-                "name": str(item.get("name") or item["id"]),
-                "context_length": item.get("context_length"),
-            }
-            for item in raw_models if _is_free_text_chat_model(item)
-        ]
-        _CATALOG_CACHE.sort(key=lambda item: item["id"])
-    return [dict(item) for item in _CATALOG_CACHE]
-
-
-def discover_family_models(provider: str, force_refresh: bool = False) -> list[str]:
-    """Return currently listed :free model IDs for exactly one requested family."""
-    family = FAMILIES.get(provider)
-    if family is None:
-        raise ValueError("Unknown LLM provider")
-    prefixes = family["prefixes"]
-    return [item["id"] for item in discover_free_models(force_refresh)
-            if item["id"].startswith(prefixes)]
-
-
-def resolve_free_model(provider: str, configured_model: str | None = None) -> str:
-    """Choose configured free model if live; otherwise same-family free fallback.
-
-    A paid configured ID is rejected immediately. A stale :free ID is treated as
-    a preference and replaced only by another currently listed :free model from
-    the same family. No unrelated model family is ever substituted.
-    """
-    cfg = provider_config().get(provider)
-    if cfg is None:
-        raise ValueError("Unknown LLM provider")
-    requested = (configured_model if configured_model is not None else cfg["model"]).strip()
-    if requested and not requested.endswith(":free"):
-        raise ValueError("Zero-cost mode only permits OpenRouter model IDs ending in :free")
-    candidates = discover_family_models(provider)
-    if requested and requested in candidates:
-        return requested
-    if candidates:
-        return candidates[0]
-    family_label = FAMILIES[provider]["label"]
-    raise RuntimeError(
-        f"No currently available zero-cost {family_label} model was found. "
-        "OpenRouter discovery requires a live :free variant with $0 prompt and completion pricing."
-    )
 
 
 def _prompt(history: list[dict[str, Any]]) -> str:
@@ -181,42 +139,60 @@ def _validate_vectors(payload: Any) -> list[list[float]]:
     return clean
 
 
-def predict_next(history: list[dict[str, Any]], provider: str,
-                 model: str | None = None) -> tuple[list[list[float]], float]:
-    if provider not in FAMILIES:
-        raise ValueError("Unknown LLM provider")
-    cfg = provider_config()[provider]
-    if not cfg["enabled"]:
-        raise RuntimeError("OPENROUTER_API_KEY is not configured")
-    selected_model = resolve_free_model(provider, model)
+def predict_next(history: list[dict[str, Any]], model_id: str,
+                 usage_log: list[dict[str, Any]] | None = None,
+                 purpose: str = "forecast") -> tuple[list[list[float]], float]:
+    """Call one exact free model and append an auditable usage event."""
+    selected_model = resolve_free_model(model_id)
     started = time.perf_counter()
-    response = requests.post(
-        OPENROUTER_URL,
-        headers=_headers(),
-        json={
-            "model": selected_model,
-            "temperature": 0,
-            "max_tokens": 1400,
-            "messages": [
-                {"role": "system", "content": "Return valid JSON only. Do not invent certainty."},
-                {"role": "user", "content": _prompt(history)},
-            ],
-        },
-        timeout=DEFAULT_TIMEOUT,
-    )
-    # No automatic retry: failed requests can count against free daily quotas.
-    if response.status_code == 402:
-        raise RuntimeError("OpenRouter refused the request; zero-cost route unavailable or account restricted")
-    if response.status_code == 429:
-        raise RuntimeError("OpenRouter free-tier rate limit reached; the forecast will use the existing fallback")
-    response.raise_for_status()
-    body = response.json()
+    event: dict[str, Any] = {
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "model_id": selected_model,
+        "purpose": purpose,
+        "status": "started",
+    }
     try:
+        response = requests.post(
+            OPENROUTER_URL,
+            headers=_headers(),
+            json={
+                "model": selected_model,
+                "temperature": 0,
+                "max_tokens": 1400,
+                "messages": [
+                    {"role": "system", "content": "Return valid JSON only. Do not invent certainty."},
+                    {"role": "user", "content": _prompt(history)},
+                ],
+            },
+            timeout=DEFAULT_TIMEOUT,
+        )
+        if response.status_code == 402:
+            raise RuntimeError("OpenRouter refused the request; zero-cost route unavailable or account restricted")
+        if response.status_code == 429:
+            raise RuntimeError("OpenRouter free-tier rate limit reached")
+        response.raise_for_status()
+        body = response.json()
         content = body["choices"][0]["message"]["content"]
-    except (KeyError, IndexError, TypeError) as exc:
-        raise ValueError("OpenRouter returned an unexpected chat-completion response") from exc
-    elapsed = time.perf_counter() - started
-    return _validate_vectors(content), elapsed
+        vectors = _validate_vectors(content)
+        elapsed = time.perf_counter() - started
+        event.update({
+            "status": "success",
+            "elapsed_seconds": round(elapsed, 4),
+            "response_id": body.get("id"),
+            "returned_model_id": body.get("model"),
+            "usage": body.get("usage"),
+        })
+        return vectors, elapsed
+    except Exception as exc:
+        event.update({
+            "status": "error",
+            "elapsed_seconds": round(time.perf_counter() - started, 4),
+            "error": f"{type(exc).__name__}: {exc}"[:500],
+        })
+        raise
+    finally:
+        if usage_log is not None:
+            usage_log.append(event)
 
 
 def _score(predictions: list[list[list[float]]], rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -238,48 +214,58 @@ def _score(predictions: list[list[list[float]]], rows: list[dict[str, Any]]) -> 
     }
 
 
-def evaluate_llm_models(history: list[dict[str, Any]], max_cases: int = 2) -> dict[str, Any]:
-    """Evaluate available GPT-OSS/Llama free variants on chronological samples.
+def evaluate_llm_models(history: list[dict[str, Any]], max_cases: int = 2,
+                        max_models: int | None = None) -> dict[str, Any]:
+    """Benchmark a bounded set of dynamically discovered free models.
 
-    Hard cap: two cases per split per family. With two families and three
-    scheduled jobs/day this is at most 24 chat-completion requests/day. The
-    model catalogue is discovered once per runner process and cached.
+    The catalogue is not restricted to GPT-OSS/Llama or any predefined vendor.
+    Model count and cases are capped to protect free-tier quotas. Every attempted
+    inference records the exact model ID, split, timestamp, status and latency.
     """
-    cfg = provider_config()
-    enabled = [name for name in FAMILIES if cfg[name]["enabled"]]
+    if not os.getenv("OPENROUTER_API_KEY", "").strip():
+        return {
+            "available": False,
+            "reason": "OpenRouter is not configured. Add OPENROUTER_API_KEY to GitHub Actions secrets.",
+            "scores": {}, "model_usage": [], "discovered_models": [],
+            "max_cases_per_split": max(1, min(int(max_cases), MAX_FREE_CASES_PER_SPLIT)),
+            "free_mode": True,
+        }
     max_cases = max(1, min(int(max_cases), MAX_FREE_CASES_PER_SPLIT))
-    if not enabled:
-        return {"available": False,
-                "reason": "OpenRouter is not configured. Add OPENROUTER_API_KEY to GitHub Actions secrets.",
-                "scores": {}, "providers": cfg, "discovery": {},
-                "max_cases_per_split": max_cases, "free_mode": True}
     try:
         catalog = discover_free_models(force_refresh=True)
-        discovery = {
-            provider: {
-                "family": FAMILIES[provider]["label"],
-                "available_models": discover_family_models(provider),
-                "available": bool(discover_family_models(provider)),
-            }
-            for provider in enabled
-        }
     except Exception as exc:
-        reason = f"OpenRouter model discovery failed ({type(exc).__name__}): {exc}"
-        return {"available": False, "reason": reason, "scores": {}, "providers": cfg,
-                "discovery": {}, "max_cases_per_split": max_cases, "free_mode": True}
+        return {
+            "available": False,
+            "reason": f"OpenRouter model discovery failed ({type(exc).__name__}): {exc}",
+            "scores": {}, "model_usage": [], "discovered_models": [],
+            "max_cases_per_split": max_cases, "free_mode": True,
+        }
 
-    for provider in enabled:
-        if not discovery[provider]["available"]:
-            discovery[provider]["reason"] = (
-                "No currently listed :free model with zero prompt and completion pricing "
-                "was found for this model family. No other family or paid model was substituted."
-            )
+    try:
+        requested_limit = int(max_models if max_models is not None else os.getenv("NYX_LLM_MAX_MODELS", str(DEFAULT_MAX_MODELS)))
+    except (TypeError, ValueError):
+        requested_limit = DEFAULT_MAX_MODELS
+    model_limit = max(1, min(requested_limit, 10))
+    preferred = [x.strip() for x in os.getenv("NYX_LLM_MODELS", "").split(",") if x.strip()]
+    catalog_ids = [item["id"] for item in catalog]
+    # Explicit preferences only reorder eligible catalogue entries; they cannot
+    # introduce an unlisted or paid model.
+    ordered = [m for m in preferred if m in catalog_ids]
+    ordered += [m for m in catalog_ids if m not in ordered]
+    selected_models = ordered[:model_limit]
 
+    base = {
+        "scores": {}, "model_usage": [], "discovered_models": catalog,
+        "selected_models": selected_models, "max_models": model_limit,
+        "max_cases_per_split": max_cases, "free_mode": True,
+        "selection_note": "All selected models are live-discovered :free text variants with $0 prompt and completion pricing. No paid fallback is permitted.",
+    }
     if len(history) < 380:
-        return {"available": False, "reason": "LLM evaluation requires at least 380 historical draws.",
-                "scores": {}, "providers": cfg, "discovery": discovery,
-                "catalog_free_model_count": len(catalog), "max_cases_per_split": max_cases,
-                "free_mode": True}
+        return {"available": False, "reason": "LLM evaluation requires at least 380 historical draws.", **base}
+    if not selected_models:
+        return {"available": False,
+                "reason": "OpenRouter currently lists no eligible :free text models with zero prompt and completion pricing.",
+                **base}
 
     evaluable = min(200, len(history) - 180)
     validation_cases = evaluable // 2
@@ -298,51 +284,62 @@ def evaluate_llm_models(history: list[dict[str, Any]], max_cases: int = 2) -> di
     split_indices = {"validation": indices(validation_start, test_start),
                      "test": indices(test_start, len(history))}
     scores: dict[str, Any] = {}
-    for provider in enabled:
-        scores[provider] = {"validation": {}, "test": {}, "model": None}
-        if not discovery[provider]["available"]:
-            for split in ("validation", "test"):
-                scores[provider][split] = {"cases": 0, "errors": ["ModelUnavailable"],
-                                           "reason": discovery[provider]["reason"]}
-            continue
-        try:
-            selected_model = resolve_free_model(provider, cfg[provider]["model"])
-            scores[provider]["model"] = selected_model
-        except Exception as exc:
-            for split in ("validation", "test"):
-                scores[provider][split] = {"cases": 0, "errors": [type(exc).__name__], "reason": str(exc)}
-            continue
+    usage: list[dict[str, Any]] = []
+    for model_id in selected_models:
+        scores[model_id] = {"model_id": model_id, "validation": {}, "test": {}}
         for split, positions in split_indices.items():
             forecasts, forecast_rows, durations = [], [], []
             errors = []
             for index in positions:
+                purpose = f"benchmark:{split}:draw-{history[index]['draw_number']}"
+                before_events = len(usage)
                 try:
-                    vectors, elapsed = predict_next(history[:index], provider, selected_model)
+                    vectors, elapsed = predict_next(
+                        history[:index], model_id, usage_log=usage, purpose=purpose,
+                    )
+                    if len(usage) == before_events:
+                        # Defensive event record for wrapped/mock/custom callers;
+                        # the normal predict_next path records richer response data.
+                        usage.append({
+                            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                            "model_id": model_id, "purpose": purpose,
+                            "status": "success", "elapsed_seconds": round(float(elapsed), 4),
+                        })
                     forecasts.append(vectors)
                     forecast_rows.append(history[index])
                     durations.append(elapsed)
                 except Exception as exc:
-                    errors.append(f"{type(exc).__name__}: {exc}")
+                    if len(usage) == before_events:
+                        usage.append({
+                            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                            "model_id": model_id, "purpose": purpose,
+                            "status": "error",
+                            "error": f"{type(exc).__name__}: {exc}"[:500],
+                        })
+                    errors.append(f"{type(exc).__name__}: {exc}"[:500])
             if forecasts:
                 scored = _score(forecasts, forecast_rows)
-                scored["mean_inference_seconds"] = sum(durations) / len(durations)
-                scored["successful_calls"] = len(forecasts)
-                scored["requested_calls"] = len(positions)
-                scored["errors"] = errors[:3]
-                scores[provider][split] = scored
+                scored.update({
+                    "mean_inference_seconds": sum(durations) / len(durations),
+                    "successful_calls": len(forecasts),
+                    "requested_calls": len(positions),
+                    "errors": errors[:3],
+                })
+                scores[model_id][split] = scored
             else:
-                scores[provider][split] = {"cases": 0, "errors": errors[:3],
-                                           "reason": "No successful inference calls"}
+                scores[model_id][split] = {
+                    "cases": 0, "successful_calls": 0,
+                    "requested_calls": len(positions), "errors": errors[:3],
+                    "reason": "No successful inference calls",
+                }
     return {
-        "available": any(scores[p]["validation"].get("cases", 0) for p in enabled),
-        "reason": None if any(discovery[p]["available"] for p in enabled) else
-                  "No free GPT-OSS or Llama model is currently listed. Check the OpenRouter free catalogue and run again.",
-        "scores": scores, "providers": cfg, "discovery": discovery,
-        "catalog_free_model_count": len(catalog),
+        "available": any(v["validation"].get("cases", 0) for v in scores.values()),
+        "reason": None if any(v["validation"].get("cases", 0) for v in scores.values())
+                  else "Free models were discovered, but no benchmark inference succeeded.",
+        **base,
+        "scores": scores,
+        "model_usage": usage,
         "validation_start_draw": history[validation_start]["draw_number"],
         "test_start_draw": history[test_start]["draw_number"],
-        "max_cases_per_split": max_cases,
-        "daily_request_budget_estimate": max_cases * 2 * len(enabled) * 3,
-        "free_mode": True,
-        "selection_note": "Runtime-discovered :free models with $0 input/output pricing only. No paid or cross-family fallback. LLM results are benchmark-only.",
+        "daily_request_budget_estimate": len(selected_models) * max_cases * 2 * 3,
     }

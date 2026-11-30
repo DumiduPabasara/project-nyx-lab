@@ -63,14 +63,21 @@ def forecast(history):
         llm_cases = 2
     llm_report = evaluate_llm_models(history, max_cases=llm_cases)
 
-    # Explicit operator override permits a configured GPT/Llama model to create
-    # the next forecast. Benchmark scores alone never auto-promote an LLM.
-    requested=os.getenv("NYX_FORECAST_MODEL", "").strip().lower()
-    if requested in ("gpt", "llama"):
-        name=requested
+    # An explicit exact OpenRouter model ID may be used for a forecast.
+    # It must be currently discoverable and end in :free. Benchmark scores
+    # alone never auto-promote an LLM.
+    requested=os.getenv("NYX_FORECAST_MODEL", "").strip()
+    llm_forecast_model = None
     try:
-        if name in ("gpt", "llama"):
-            vectors,_=predict_llm(history,name)
+        if requested:
+            if not requested.endswith(":free"):
+                raise ValueError("NYX_FORECAST_MODEL must be an exact :free model ID")
+            llm_usage = llm_report.setdefault("model_usage", [])
+            vectors,_=predict_llm(
+                history, requested, usage_log=llm_usage, purpose="prospective_forecast"
+            )
+            llm_forecast_model = requested
+            name = "llm:" + requested
         elif name in ("lstm","gru","ensemble","transformer"):
             vectors=predict_next(history,name)
         else:
