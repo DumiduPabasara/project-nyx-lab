@@ -26,6 +26,20 @@ DEFAULT_TIMEOUT = 45
 MAX_FREE_CASES_PER_SPLIT = 2
 DEFAULT_MAX_MODELS = 3
 _CATALOG_CACHE: list[dict[str, Any]] | None = None
+MAX_TOKENS = 3000            # reasoning models need headroom beyond the JSON itself
+MAX_RATE_LIMIT_RETRIES = 2   # extra attempts after a 429
+RETRY_BACKOFF_SECONDS = (8, 20)
+MAX_RETRY_AFTER = 30         # never wait longer than this for one retry
+CALL_DELAY_SECONDS = 4       # pause between benchmark calls to respect free-tier limits
+MAX_RATE_LIMITED_CALLS = 2   # give up on a model after this many exhausted 429s
+
+
+class RateLimitError(RuntimeError):
+    """OpenRouter free-tier rate limit persisted after retries."""
+
+
+def _snippet(text: Any, limit: int = 300) -> str:
+    return " ".join(str(text).split())[:limit]
 
 
 def _is_zero_price(value: Any) -> bool:
@@ -164,28 +178,49 @@ def predict_next(history: list[dict[str, Any]], model_id: str,
         "status": "started",
     }
     try:
-        response = requests.post(
-            OPENROUTER_URL,
-            headers=_headers(),
-            json={
-                "model": selected_model,
-                "temperature": 0,
-                "max_tokens": 1400,
-                "messages": [
-                    {"role": "system", "content": "Return valid JSON only. Do not invent certainty."},
-                    {"role": "user", "content": _prompt(history)},
-                ],
-            },
-            timeout=DEFAULT_TIMEOUT,
-        )
+        payload = {
+            "model": selected_model,
+            "temperature": 0,
+            "max_tokens": MAX_TOKENS,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": "Return valid JSON only. Do not invent certainty."},
+                {"role": "user", "content": _prompt(history)},
+            ],
+        }
+        attempt = 0
+        while True:
+            response = requests.post(OPENROUTER_URL, headers=_headers(), json=payload,
+                                     timeout=DEFAULT_TIMEOUT)
+            if response.status_code == 400 and "response_format" in payload:
+                # Some models do not support JSON mode; retry once without it.
+                payload.pop("response_format")
+                continue
+            if response.status_code == 429:
+                if attempt >= MAX_RATE_LIMIT_RETRIES:
+                    raise RateLimitError("OpenRouter free-tier rate limit reached (retries exhausted)")
+                try:
+                    wait = float(response.headers.get("Retry-After", ""))
+                except (TypeError, ValueError):
+                    wait = RETRY_BACKOFF_SECONDS[min(attempt, len(RETRY_BACKOFF_SECONDS) - 1)]
+                time.sleep(min(max(wait, 1), MAX_RETRY_AFTER))
+                attempt += 1
+                continue
+            break
         if response.status_code == 402:
             raise RuntimeError("OpenRouter refused the request; zero-cost route unavailable or account restricted")
-        if response.status_code == 429:
-            raise RuntimeError("OpenRouter free-tier rate limit reached")
         response.raise_for_status()
         body = response.json()
-        content = body["choices"][0]["message"]["content"]
-        vectors = _validate_vectors(content)
+        choice = body["choices"][0]
+        content = (choice.get("message") or {}).get("content")
+        try:
+            if not content:
+                raise ValueError("LLM returned empty content")
+            vectors = _validate_vectors(content)
+        except ValueError as exc:
+            # Keep a short sample so a bad response can be diagnosed from the usage log.
+            raise ValueError(f"{exc} (finish_reason={choice.get('finish_reason')}; "
+                             f"response_start={_snippet(content)!r})") from exc
         elapsed = time.perf_counter() - started
         event.update({
             "status": "success",
@@ -199,7 +234,7 @@ def predict_next(history: list[dict[str, Any]], model_id: str,
         event.update({
             "status": "error",
             "elapsed_seconds": round(time.perf_counter() - started, 4),
-            "error": f"{type(exc).__name__}: {exc}"[:500],
+            "error": f"{type(exc).__name__}: {exc}"[:700],
         })
         raise
     finally:
@@ -299,10 +334,14 @@ def evaluate_llm_models(history: list[dict[str, Any]], max_cases: int = 2,
     usage: list[dict[str, Any]] = []
     for model_id in selected_models:
         scores[model_id] = {"model_id": model_id, "validation": {}, "test": {}}
+        rate_limited = 0
         for split, positions in split_indices.items():
             forecasts, forecast_rows, durations = [], [], []
             errors = []
             for index in positions:
+                if rate_limited >= MAX_RATE_LIMITED_CALLS:
+                    errors.append("Skipped: model repeatedly rate limited")
+                    continue
                 purpose = f"benchmark:{split}:draw-{history[index]['draw_number']}"
                 before_events = len(usage)
                 try:
@@ -321,6 +360,8 @@ def evaluate_llm_models(history: list[dict[str, Any]], max_cases: int = 2,
                     forecast_rows.append(history[index])
                     durations.append(elapsed)
                 except Exception as exc:
+                    if isinstance(exc, RateLimitError):
+                        rate_limited += 1
                     if len(usage) == before_events:
                         usage.append({
                             "timestamp_utc": datetime.now(timezone.utc).isoformat(),
@@ -329,6 +370,8 @@ def evaluate_llm_models(history: list[dict[str, Any]], max_cases: int = 2,
                             "error": f"{type(exc).__name__}: {exc}"[:500],
                         })
                     errors.append(f"{type(exc).__name__}: {exc}"[:500])
+                finally:
+                    time.sleep(CALL_DELAY_SECONDS)
             if forecasts:
                 scored = _score(forecasts, forecast_rows)
                 scored.update({

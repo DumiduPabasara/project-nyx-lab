@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import llm_models
+llm_models.CALL_DELAY_SECONDS = 0  # keep tests fast
 from llm_models import (
     _is_free_text_chat_model,
     _validate_vectors,
@@ -153,6 +154,72 @@ class LLMModelTests(unittest.TestCase):
         self.assertEqual(usage[0]["returned_model_id"], "provider/test:free")
         self.assertEqual(usage[0]["response_id"], "gen-123")
         self.assertEqual(usage[0]["status"], "success")
+
+    def _resp(self, status, body=None, headers=None):
+        r = Mock()
+        r.status_code = status
+        r.headers = headers or {}
+        r.json.return_value = body or {}
+        r.raise_for_status.return_value = None
+        return r
+
+    @patch("llm_models.time.sleep")
+    @patch("llm_models.requests.get")
+    @patch("llm_models.requests.post")
+    def test_rate_limit_is_retried_then_succeeds(self, post, get, sleep):
+        catalog = Mock()
+        catalog.json.return_value = {"data": [catalog_item("provider/test:free")]}
+        catalog.raise_for_status.return_value = None
+        get.return_value = catalog
+        vectors = [[1.0] * size for size in llm_models.SYMBOL_SIZES]
+        ok = self._resp(200, {"id": "g", "choices": [{"message": {"content": json_payload(vectors)}}]})
+        post.side_effect = [self._resp(429, headers={"Retry-After": "3"}), ok]
+        with patch.dict(os.environ, {"OPENROUTER_API_KEY": "test"}, clear=True):
+            result, _ = predict_next(history_rows(1), "provider/test:free", usage_log=[])
+        self.assertEqual(len(result), 7)
+        self.assertEqual(post.call_count, 2)
+        sleep.assert_any_call(3.0)
+
+    @patch("llm_models.time.sleep")
+    @patch("llm_models.requests.get")
+    @patch("llm_models.requests.post")
+    def test_persistent_rate_limit_raises_rate_limit_error(self, post, get, sleep):
+        catalog = Mock()
+        catalog.json.return_value = {"data": [catalog_item("provider/test:free")]}
+        catalog.raise_for_status.return_value = None
+        get.return_value = catalog
+        post.return_value = self._resp(429)
+        usage = []
+        with patch.dict(os.environ, {"OPENROUTER_API_KEY": "test"}, clear=True):
+            with self.assertRaises(llm_models.RateLimitError):
+                predict_next(history_rows(1), "provider/test:free", usage_log=usage)
+        self.assertEqual(post.call_count, llm_models.MAX_RATE_LIMIT_RETRIES + 1)
+        self.assertEqual(usage[0]["status"], "error")
+
+    @patch("llm_models.requests.get")
+    @patch("llm_models.requests.post")
+    def test_bad_response_logs_a_snippet(self, post, get):
+        catalog = Mock()
+        catalog.json.return_value = {"data": [catalog_item("provider/test:free")]}
+        catalog.raise_for_status.return_value = None
+        get.return_value = catalog
+        post.return_value = self._resp(200, {"choices": [{"finish_reason": "length",
+                                                           "message": {"content": '{"answer": 42}'}}]})
+        usage = []
+        with patch.dict(os.environ, {"OPENROUTER_API_KEY": "test"}, clear=True):
+            with self.assertRaises(ValueError):
+                predict_next(history_rows(1), "provider/test:free", usage_log=usage)
+        self.assertIn("finish_reason=length", usage[0]["error"])
+        self.assertIn("answer", usage[0]["error"])
+
+    @patch("llm_models.predict_next", side_effect=llm_models.RateLimitError("limited"))
+    @patch("llm_models.discover_free_models")
+    def test_rate_limited_model_is_skipped_after_repeated_failures(self, discover, predict):
+        discover.return_value = [{"id": "a/x:free", "name": "x", "context_length": 1,
+                                  "prompt_price": "0", "completion_price": "0"}]
+        with patch.dict(os.environ, {"OPENROUTER_API_KEY": "t", "NYX_LLM_MAX_MODELS": "1"}, clear=True):
+            evaluate_llm_models(history_rows(400), max_cases=2)
+        self.assertEqual(predict.call_count, llm_models.MAX_RATE_LIMITED_CALLS)
 
 
 def json_payload(vectors):
