@@ -31,6 +31,9 @@ jobs:
       NYX_LLM_EVAL_CASES: ${{ vars.NYX_LLM_EVAL_CASES || '2' }}
       NYX_PUBLIC_URL: ${{ vars.NYX_PUBLIC_URL }}
       NYX_FORECAST_MODEL: ${{ vars.NYX_FORECAST_MODEL }}
+      NYX_LLM_MAX_MODELS: ${{ vars.NYX_LLM_MAX_MODELS }}
+      NYX_LLM_MODELS: ${{ vars.NYX_LLM_MODELS }}
+      MAX_PAGES: ${{ inputs.max-pages || '100' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -48,4 +51,4 @@ jobs:
       - name: Install browser
         run: python -m playwright install --with-deps chromium
       - name: Collect results and generate forecast
-        run: python job.py --max-pages 100
+        run: python job.py --max-pages "$MAX_PAGES"

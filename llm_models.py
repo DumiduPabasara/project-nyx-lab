@@ -119,9 +119,21 @@ def _prompt(history: list[dict[str, Any]]) -> str:
     )
 
 
+def _extract_json(text: str) -> Any:
+    """Parse JSON even when a model wraps it in ```json fences or adds prose."""
+    text = text.strip()
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        start, end = text.find("{"), text.rfind("}")
+        if start == -1 or end <= start:
+            raise
+        return json.loads(text[start:end + 1])
+
+
 def _validate_vectors(payload: Any) -> list[list[float]]:
     if isinstance(payload, str):
-        payload = json.loads(payload)
+        payload = _extract_json(payload)
     vectors = payload.get("vectors") if isinstance(payload, dict) else None
     if not isinstance(vectors, list) or len(vectors) != 7:
         raise ValueError("LLM response must contain seven probability vectors")

@@ -12,6 +12,13 @@ from llm_models import evaluate_llm_models, predict_next as predict_llm
 from storage import draws,insert_draw,insert_prediction,predictions
 
 
+def start_draw_from_env():
+    raw=os.environ.get('NYX_START_DRAW','').strip()
+    if not raw.isdigit() or int(raw)<=0:
+        raise SystemExit('NYX_START_DRAW must be set to a positive draw number when no draws are stored yet')
+    return int(raw)
+
+
 def import_csv(path):
     count=0
     with Path(path).open(encoding='utf-8-sig',newline='') as file:
@@ -61,13 +68,17 @@ def forecast(history):
         llm_cases = int(os.getenv("NYX_LLM_EVAL_CASES", "2"))
     except ValueError:
         llm_cases = 2
-    llm_report = evaluate_llm_models(history, max_cases=llm_cases)
+    try:
+        llm_report = evaluate_llm_models(history, max_cases=llm_cases)
+    except Exception as exc:
+        # The optional benchmark must never block the forecast itself.
+        llm_report = {'available': False, 'scores': {}, 'model_usage': [],
+                      'reason': f'LLM benchmark failed ({type(exc).__name__})'}
 
     # An explicit exact OpenRouter model ID may be used for a forecast.
     # It must be currently discoverable and end in :free. Benchmark scores
     # alone never auto-promote an LLM.
     requested=os.getenv("NYX_FORECAST_MODEL", "").strip()
-    llm_forecast_model = None
     try:
         if requested:
             if not requested.endswith(":free"):
@@ -76,7 +87,6 @@ def forecast(history):
             vectors,_=predict_llm(
                 history, requested, usage_log=llm_usage, purpose="prospective_forecast"
             )
-            llm_forecast_model = requested
             name = "llm:" + requested
         elif name in ("lstm","gru","ensemble","transformer"):
             vectors=predict_next(history,name)
@@ -113,7 +123,7 @@ def main():
     if args.import_csv:print('Imported:',import_csv(args.import_csv))
     items=draws(private=True)
     if not args.skip_scrape and args.max_pages:
-        start=items[-1]['draw_number']+1 if items else int(os.environ['NYX_START_DRAW'])
+        start=items[-1]['draw_number']+1 if items else start_draw_from_env()
         from collector import collect
         print('Collection:',collect(start,args.max_pages))
     items=draws(private=True)

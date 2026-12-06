@@ -10,7 +10,9 @@ def config(name):
     if name in ('SUPABASE_URL','SUPABASE_ANON_KEY'):
         try:
             import streamlit as st
-            return str(st.secrets.get(name, ''))
+            value = str(st.secrets.get(name, ''))
+            if value:
+                return value
         except (ImportError, FileNotFoundError, KeyError):
             pass
     raise RuntimeError('Missing private configuration: ' + name)
